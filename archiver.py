@@ -147,6 +147,15 @@ def init_sqlite(path: str) -> sqlite3.Connection:
 
         CREATE INDEX IF NOT EXISTS idx_streams_start
             ON streams(stream_start);
+            
+        CREATE TABLE IF NOT EXISTS channel_stats_daily (
+            channel_id       TEXT NOT NULL,
+            snapshot_date    TEXT NOT NULL,
+            subscriber_count INTEGER,
+            view_count       INTEGER,
+            video_count      INTEGER,
+            PRIMARY KEY (channel_id, snapshot_date)
+        );            
     """)
     conn.commit()
     return conn
@@ -229,6 +238,22 @@ def archive_stream(hist: sqlite3.Connection, stream: dict,
         for r in timeseries_rows
     ])
 
+def archive_channel_stats(lconn, hist) -> int:
+    """Copy every live channel_stats_daily row into history.db (idempotent)."""
+    with lconn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        cur.execute("""
+            SELECT channel_id, snapshot_date, subscriber_count, view_count, video_count
+            FROM channel_stats_daily
+        """)
+        rows = cur.fetchall()
+    before = hist.total_changes
+    hist.executemany(
+        "INSERT OR IGNORE INTO channel_stats_daily VALUES (?,?,?,?,?)",
+        [(r["channel_id"], r["snapshot_date"].isoformat(), r["subscriber_count"],
+          r["view_count"], r["video_count"]) for r in rows],
+    )
+    hist.commit()
+    return hist.total_changes - before
 
 # ── Build org lookup from ORG_MAP ─────────────────────────────────────────────
 
@@ -302,6 +327,13 @@ def main():
 
         hist.commit()
 
+    try:
+        n = archive_channel_stats(lconn, hist)
+        log.info("Channel stats: %d new row(s) archived to history.db.", n)
+    except psycopg2.errors.UndefinedTable:
+        log.info("channel_stats_daily not created yet; skipping.")
+        lconn.rollback()
+  
     lconn.close()
     hist.close()
 
