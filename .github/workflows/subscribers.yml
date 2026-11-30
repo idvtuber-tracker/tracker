@@ -1,0 +1,39 @@
+name: Daily Subscriber Snapshot
+
+on:
+  schedule:
+    - cron: '10 20 * * *'      # 20:10 UTC = 03:10 WIB
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: subscribers
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Run subscriber snapshot
+        id: snap
+        env:
+          YOUTUBE_API_KEY:    ${{ secrets.YOUTUBE_API_KEY }}
+          CHANNEL_IDS:        ${{ secrets.CHANNEL_IDS }}
+          AIVEN_DATABASE_URL: ${{ secrets.AIVEN_DATABASE_URL }}
+          PYTHONUTF8: "1"
+        run: python subscriber_tracker.py
+      - name: Notify Discord on failure
+        if: failure()
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: |
+          curl -s -X POST "$DISCORD_WEBHOOK" -H "Content-Type: application/json" \
+            -d "{\"content\":\"Subscriber snapshot failed: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}"
