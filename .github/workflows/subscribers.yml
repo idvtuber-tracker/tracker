@@ -2,18 +2,41 @@ name: Daily Subscriber Snapshot
 
 on:
   schedule:
-    - cron: '10 20 * * *'      # 20:10 UTC = 03:10 WIB
+    - cron: '17 * * * *'       # hourly, off the :00 peak; first run after 00:00 WIB wins
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: write               # needed to delete old runs
 
 concurrency:
   group: subscribers
   cancel-in-progress: false
 
 jobs:
+  # ── 1. Has today's (WIB) snapshot already been captured? ─────────────────
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      today: ${{ steps.date.outputs.today }}
+      done:  ${{ steps.flag.outputs.cache-hit }}
+    steps:
+      - name: Compute today's date (WIB)
+        id: date
+        run: echo "today=$(TZ=Asia/Jakarta date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Already captured today?
+        id: flag
+        uses: actions/cache/restore@v4
+        with:
+          path: .snapshot-done
+          key: subs-done-${{ steps.date.outputs.today }}
+          lookup-only: true
+
+  # ── 2. Capture, skipped entirely if today is already done ────────────────
   snapshot:
+    needs: check
+    if: needs.check.outputs.done != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,18 +45,105 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
+
       - name: Run subscriber snapshot
-        id: snap
         env:
           YOUTUBE_API_KEY:    ${{ secrets.YOUTUBE_API_KEY }}
           CHANNEL_IDS:        ${{ secrets.CHANNEL_IDS }}
           AIVEN_DATABASE_URL: ${{ secrets.AIVEN_DATABASE_URL }}
           PYTHONUTF8: "1"
         run: python subscriber_tracker.py
-      - name: Notify Discord on failure
-        if: failure()
+
+      # Only reached on success. Saving the flag first means a Discord hiccup
+      # below can never cause a duplicate capture.
+      - name: Mark today as captured
+        run: echo "${{ needs.check.outputs.today }}" > .snapshot-done
+
+      - name: Save flag
+        uses: actions/cache/save@v4
+        with:
+          path: .snapshot-done
+          key: subs-done-${{ needs.check.outputs.today }}
+
+      # ── Recovery notice: only if a failure alert was sent earlier today ──
+      - name: Was a failure alerted today?
+        id: was_alerted
+        if: success()
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .failure-notified
+          key: subs-failed-${{ needs.check.outputs.today }}
+          lookup-only: true
+
+      - name: Notify Discord (recovered)
+        if: success() && steps.was_alerted.outputs.cache-hit == 'true'
+        continue-on-error: true
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: |
           curl -s -X POST "$DISCORD_WEBHOOK" -H "Content-Type: application/json" \
-            -d "{\"content\":\"Subscriber snapshot failed: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}"
+            -d "{\"content\":\"Subscriber snapshot recovered (${{ needs.check.outputs.today }}). Today's capture succeeded: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}"
+
+      # ── Failure alert: first failure of the day only ─────────────────────
+      - name: Already alerted today?
+        id: alerted
+        if: failure()
+        uses: actions/cache/restore@v4
+        with:
+          path: .failure-notified
+          key: subs-failed-${{ needs.check.outputs.today }}
+          lookup-only: true
+
+      - name: Create alert flag file
+        if: failure() && steps.alerted.outputs.cache-hit != 'true'
+        run: echo "${{ needs.check.outputs.today }}" > .failure-notified
+
+      - name: Notify Discord (first failure of the day)
+        if: failure() && steps.alerted.outputs.cache-hit != 'true'
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+        run: |
+          curl -s -X POST "$DISCORD_WEBHOOK" -H "Content-Type: application/json" \
+            -d "{\"content\":\"Subscriber snapshot failed (${{ needs.check.outputs.today }}). Further failures today will not re-alert, and hourly retries continue: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}\"}"
+
+      - name: Save alert flag
+        if: failure() && steps.alerted.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .failure-notified
+          key: subs-failed-${{ needs.check.outputs.today }}
+
+  # ── 3. Log cleanup (runs every time) ─────────────────────────────────────
+  cleanup:
+    needs: [check, snapshot]
+    if: always()
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      CURRENT: ${{ github.run_id }}
+    steps:
+      - name: Purge completed no-op runs
+        run: |
+          gh run list --repo "$REPO" --workflow "Daily Subscriber Snapshot" \
+            --status completed --limit 200 --json databaseId --jq '.[].databaseId' |
+          while read -r id; do
+            [ "$id" = "$CURRENT" ] && continue
+            concl=$(gh api "repos/$REPO/actions/runs/$id/jobs" \
+              --jq '[.jobs[] | select(.name=="snapshot") | .conclusion] | first')
+            if [ "$concl" = "skipped" ]; then
+              gh api -X DELETE "repos/$REPO/actions/runs/$id" && echo "Deleted no-op run $id"
+            fi
+          done
+
+      - name: Purge runs older than 7 days
+        run: |
+          cutoff=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh run list --repo "$REPO" --workflow "Daily Subscriber Snapshot" \
+            --status completed --limit 200 --json databaseId,createdAt \
+            --jq ".[] | select(.createdAt < \"$cutoff\") | .databaseId" |
+          while read -r id; do
+            [ "$id" = "$CURRENT" ] && continue
+            gh api -X DELETE "repos/$REPO/actions/runs/$id" && echo "Deleted old run $id"
+          done
