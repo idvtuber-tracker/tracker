@@ -75,6 +75,15 @@ SCAN_WORKERS               = int(os.environ.get("SCAN_WORKERS", "8"))
 # two runs coordinate through a file lock + a "ready" marker in
 # PERSISTENT_STATE_DIR, so BOTH runner services must see the same directory
 # (set PERSISTENT_STATE_DIR explicitly in tracker.yml, e.g. C:\idvt-state).
+# Two-runner handoff is OFF by default (HANDOFF_ENABLED=0): the tracker then
+# behaves like the original single-runner loop (runs until the runner stops
+# it; the workflow restarts it). Set HANDOFF_ENABLED=1 only when two runner
+# services are confirmed working.
+HANDOFF_ENABLED            = os.environ.get("HANDOFF_ENABLED", "0").strip() == "1"
+# Known-stream state is saved every cycle and restored on startup (if fresher
+# than STATE_MAX_AGE_SEC) so analytics for already-live streams resume in the
+# very first cycle after a restart, before the channel scan even runs.
+STATE_MAX_AGE_SEC          = int(os.environ.get("STATE_MAX_AGE_SEC", "900"))
 MAX_RUNTIME_SEC            = int(os.environ.get("MAX_RUNTIME_SEC", "5400"))
 HANDOFF_LEAD_SEC           = int(os.environ.get("HANDOFF_LEAD_SEC", "420"))
 # If the successor never reports ready (e.g. second runner offline), keep
@@ -85,9 +94,11 @@ STATE_DIR = os.environ.get("PERSISTENT_STATE_DIR") or os.path.dirname(os.path.ab
 os.makedirs(STATE_DIR, exist_ok=True)
 LOCK_FILE  = os.path.join(STATE_DIR, "tracker.lock")
 READY_FILE = os.path.join(STATE_DIR, "successor_ready")
+STATE_FILE = os.path.join(STATE_DIR, "known_streams.json")
 if not os.environ.get("PERSISTENT_STATE_DIR"):
-    log.warning("PERSISTENT_STATE_DIR not set — using %s. Overlapping handoff only "
-                "works if every runner shares the same state directory.", STATE_DIR)
+    log.warning("PERSISTENT_STATE_DIR not set — using %s, which the workflow's "
+                "checkout wipes every run, so restart-restore of live streams "
+                "will not work. Set it to a folder outside the workspace.", STATE_DIR)
 
 
 # ── YouTube API client ─────────────────────────────────────────────────────────
@@ -699,6 +710,34 @@ def _remove(path: str) -> None:
         pass
 
 
+def _save_state(streams: dict) -> None:
+    try:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"saved_at": time.time(), "streams": streams}, f, default=str)
+        os.replace(tmp, STATE_FILE)
+    except Exception as e:
+        log.warning("Could not save known-stream state: %s", e)
+
+
+def _load_state() -> dict:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        age = time.time() - float(data.get("saved_at", 0))
+        if age > STATE_MAX_AGE_SEC:
+            log.info("Saved stream state is %.0fs old (> %ds) — ignoring.", age, STATE_MAX_AGE_SEC)
+            return {}
+        streams = data.get("streams", {})
+        log.info("Restored %d known stream(s) from state saved %.0fs ago.", len(streams), age)
+        return streams
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        log.warning("Could not load known-stream state: %s", e)
+        return {}
+
+
 def successor_ready() -> bool:
     """True if a standby successor has refreshed the ready marker recently."""
     try:
@@ -1048,7 +1087,21 @@ def run() -> int:
     # first cycle.
     lock = HandoffLock(LOCK_FILE)
     first_cycle_after_takeover = False
-    if lock.try_acquire():
+    if not HANDOFF_ENABLED:
+        # Single-runner mode: no lock, no standby. Just restore live streams
+        # from the previous run so analytics resume immediately.
+        restored = _load_state()
+        if restored:
+            known_streams = restored
+            if AIVEN_DATABASE_URL:
+                for s_ in known_streams.values():
+                    ch_ = s_.get("channel_id")
+                    if ch_ and ch_ not in channel_tables:
+                        tbl_ = init_channel_table(ch_, s_.get("channel_name", ""))
+                        if tbl_:
+                            channel_tables[ch_] = tbl_
+            first_cycle_after_takeover = True
+    elif lock.try_acquire():
         _remove(READY_FILE)                  # clear any stale marker
     else:
         log.info("Standby: predecessor still tracking — warming up.")
@@ -1089,7 +1142,9 @@ def run() -> int:
 
     run_started          = time.monotonic()
     successor_dispatched = False
-    exit_code            = 3   # overwritten below on a clean handoff
+    # Single-runner mode keeps the original behaviour: a signal-driven stop
+    # exits 0. In handoff mode a stop is non-zero so the fallback restarts.
+    exit_code            = 3 if HANDOFF_ENABLED else 0
 
     last_deploy_time  = datetime.now(timezone.utc)
     # How often to fire the dashboard deploy dispatch (seconds). Default 900s
@@ -1106,15 +1161,15 @@ def run() -> int:
     while _running:
         # ── planned lifetime / handoff ────────────────────────────────────
         age = time.monotonic() - run_started
-        if not successor_dispatched and age >= MAX_RUNTIME_SEC - HANDOFF_LEAD_SEC:
+        if HANDOFF_ENABLED and not successor_dispatched and age >= MAX_RUNTIME_SEC - HANDOFF_LEAD_SEC:
             successor_dispatched = dispatch_successor()
             log.info("Successor dispatch %s.",
                      "sent" if successor_dispatched else "FAILED (will retry)")
-        if age >= MAX_RUNTIME_SEC and successor_dispatched and successor_ready():
+        if HANDOFF_ENABLED and age >= MAX_RUNTIME_SEC and successor_dispatched and successor_ready():
             log.info("Successor is ready — handing off after %.0f min.", age / 60)
             exit_code = 0
             break
-        if age >= MAX_RUNTIME_SEC + HANDOFF_GRACE_SEC:
+        if HANDOFF_ENABLED and age >= MAX_RUNTIME_SEC + HANDOFF_GRACE_SEC:
             if successor_dispatched:
                 log.warning("Successor never became ready — exiting anyway; "
                             "workflow fallback will restart.")
@@ -1402,6 +1457,7 @@ def run() -> int:
                 _run_dashboard_in_background()
 
         log_active_streams(active_streams)
+        _save_state(known_streams)
 
         # ── Step 5: sleep only the remaining time ─────────────────────────
         # Subtract the time already spent on work so the total cycle length
