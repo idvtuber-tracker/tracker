@@ -1,25 +1,28 @@
 name: YouTube Livestream Tracker
 
+# ── Overlapping handoff ───────────────────────────────────────────────────────
+# tracker.py now manages its own lifetime. After MAX_RUNTIME_SEC it hands over
+# to a successor run that it dispatched HANDOFF_LEAD_SEC earlier and that has
+# already finished job setup + a warm-up scan in standby. The two runs
+# coordinate through a file lock in PERSISTENT_STATE_DIR, so only one writes
+# to the database at a time and the takeover gap is ~1 second.
+#
+# REQUIREMENTS
+#   1. TWO runner services on the same machine with the same labels (e.g.
+#      C:\actions-runner and C:\actions-runner-2), so the successor can start
+#      while the predecessor is still running. With a single runner the
+#      successor just queues and you fall back to the old behaviour (small
+#      gap), because the predecessor waits at most HANDOFF_GRACE_SEC for it.
+#   2. PERSISTENT_STATE_DIR must be the SAME folder for both runners (create it
+#      once, e.g. C:\idvt-state).
+#   3. Do NOT add a workflow-level `concurrency:` group — it would block the
+#      overlap.
+#
+# The "Restart workflow" step is now only a FALLBACK for crashes/cancellations:
+# on a clean handoff tracker.py exits 0 and has already dispatched its
+# successor itself (restarting here too would create two parallel chains).
 on:
   workflow_dispatch:
-  # NOTE: The push trigger has been intentionally removed.
-  #
-  # Originally this protected against a race condition: tracker.py used to
-  # clone the dashboard repo, commit, and push the generated dashboard/
-  # output there as part of deploy_dashboard(). That push went to a
-  # DIFFERENT repo (DASHBOARD_REPO), so it never touched this (tracker) repo's
-  # git history — but the comment below was written to document that
-  # reasoning at the time.
-  #
-  # deploy_dashboard() has since been simplified further: it no longer clones,
-  # commits, or pushes anything at all. It only fires a repository_dispatch
-  # HTTP request to the dashboard repo, which triggers that repo's own
-  # generate_live.py workflow to do all dashboard generation and deployment.
-  # tracker.py now performs zero git operations of its own beyond the
-  # standard checkout below, so there is no push-trigger race to protect
-  # against in the first place. The workflow remains self-restarting purely
-  # via workflow_dispatch (see the "Restart workflow" step), which is simpler
-  # and sufficient on its own.
 
 permissions:
   contents: write
@@ -38,20 +41,9 @@ jobs:
       # ── Split-repo dashboard setting ──────────────────────────────────────
       # DASHBOARD_REPO is the GitHub repo slug where the generated dashboard
       # pages live and where GitHub Pages is configured.
-      #
-      # Format:  "<owner>/<repo>"
-      # Example: "idvtuber-tracker/dashboard"
-      #
-      # tracker.py's deploy_dashboard() fires a single repository_dispatch
-      # "deploy-dashboard" event on this repo every DEPLOY_INTERVAL_SEC while
-      # any stream is live. That event triggers deploy_dashboard_live.yml
-      # inside the dashboard repo, which runs generate_live.py against the
-      # database directly on its own runner and deploys to GitHub Pages.
-      # tracker.py no longer clones, generates, or pushes anything itself —
-      # generation happens exactly once, entirely inside the dashboard repo.
-      #
-      # If this variable is left empty, deploy_dashboard() logs an error and
-      # skips the dispatch (no automatic fallback to the tracker repo).
+      # tracker.py's deploy_dashboard() fires a repository_dispatch
+      # "deploy-dashboard" event on it every DEPLOY_INTERVAL_SEC while any
+      # stream is live; that triggers deploy_dashboard_live.yml there.
       DASHBOARD_REPO:       idvtuber-tracker/dashboard
 
       CSV_OUTPUT_PATH:      analytics.csv
@@ -62,15 +54,24 @@ jobs:
       PYTHONUTF8:           "1"
       PYTHONIOENCODING:     "utf-8"
 
+      # ── Fast scan + overlapping handoff ───────────────────────────────────
+      PERSISTENT_STATE_DIR: C:\idvt-state   # shared by BOTH runner services
+      SCAN_WORKERS:         "8"             # parallel activities.list threads
+      MAX_RUNTIME_SEC:      "5400"          # planned lifetime of one run (90 min)
+      HANDOFF_LEAD_SEC:     "420"           # dispatch successor this long before MAX
+      HANDOFF_GRACE_SEC:    "600"           # keep tracking this long if successor never gets ready
+      STANDBY_TIMEOUT_SEC:  "1800"          # standby gives up after this long
+
       # ── Discord notifications ────────────────────────────────────────
-      # DISCORD_WEBHOOK is used by tracker.py directly (not just the YAML
-      # steps below) to send slow-cycle warnings from inside the 6-hour run.
-      # SLOW_CYCLE_THRESHOLD_SEC sets how many seconds a single poll cycle
-      # must exceed before a warning is sent. Default: 60s.
+      # DISCORD_WEBHOOK is used by tracker.py directly (slow-cycle warnings)
+      # as well as by the YAML steps below.
       DISCORD_WEBHOOK:           ${{ secrets.DISCORD_WEBHOOK }}
       SLOW_CYCLE_THRESHOLD_SEC:  "60"
 
     steps:
+      # Cheap (one API call) and only useful on the critical path to drop
+      # duplicate queued runs. The slower old-run cleanup now lives in
+      # tracker_housekeeping.yml so it no longer delays startup.
       - name: Cancel queued duplicate runs
         shell: powershell
         run: |
@@ -93,88 +94,44 @@ jobs:
           }
           Write-Host "Done cancelling duplicates."
 
-      - name: Clean up old workflow runs
-        if: always()
-        shell: powershell
-        run: |
-          $pat     = "${{ secrets.GH_PAT }}"
-          $repo    = "${{ github.repository }}"
-          $current = [int64]"${{ github.run_id }}"
-          $headers = @{
-            "Authorization"        = "Bearer $pat"
-            "Accept"               = "application/vnd.github+json"
-            "X-GitHub-Api-Version" = "2022-11-28"
-          }
-
-          # Fetch completed runs of tracker.yml only.
-          # status=completed ensures the current in_progress run is never
-          # returned, preventing accidental self-deletion.
-          $runsUrl = "https://api.github.com/repos/$repo/actions/workflows/tracker.yml/runs?status=completed&per_page=100"
-          $runs    = (Invoke-RestMethod -Uri $runsUrl -Headers $headers).workflow_runs
-
-          # Delete ONLY runs that hit the 6-hour self-hosted runner wall.
-          # These are identified by two conditions that together distinguish
-          # them from manual cancellations or duplicate-run cancellations:
-          #   1. conclusion = "cancelled"  (wall-hit runs are always cancelled)
-          #   2. duration >= 21000 seconds (5h50m) — manual/duplicate cancels
-          #      complete in seconds to minutes, never near 6 hours.
-          # All matching runs are deleted with no retention limit.
-          $deleted = 0
-          foreach ($run in $runs) {
-            if ($run.id -eq $current) { continue }
-            if ($run.conclusion -ne "cancelled") { continue }
-
-            $created = [datetime]::Parse($run.created_at).ToUniversalTime()
-            $updated = [datetime]::Parse($run.updated_at).ToUniversalTime()
-            $duration = ($updated - $created).TotalSeconds
-
-            if ($duration -ge 5500) {
-              $deleteUrl = "https://api.github.com/repos/$repo/actions/runs/$($run.id)"
-              Invoke-RestMethod -Uri $deleteUrl -Method DELETE -Headers $headers
-              Write-Host "Deleted wall run $($run.id) (duration: $([math]::Round($duration/3600, 2))h)"
-              $deleted++
-            }
-          }
-          Write-Host "Cleanup complete. Deleted $deleted run(s) that hit the wall."
-
-      # id is required so the Discord step below can inspect this step's outcome.
-
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           repository: idvtuber-tracker/tracker
           token: ${{ secrets.GH_PAT }}
 
-      - name: Force git remote URL with PAT
-        shell: powershell
-        run: |
-          $pat  = "${{ secrets.GH_PAT }}"
-          $repo = "${{ github.repository }}"
-          git remote set-url origin "https://x-access-token:$($pat)@github.com/$repo.git"
-          git config --global credential.helper store
-          $line = "https://x-access-token:$($pat)@github.com"
-          Set-Content -Path "$env:USERPROFILE\.git-credentials" -Value $line -Encoding UTF8
-          Write-Host "Remote URL and credentials set."
+      # NOTE: the old "Force git remote URL with PAT" step was removed.
+      # tracker.py performs no git operations, and that step wrote the PAT to
+      # %USERPROFILE%\.git-credentials on the laptop for no benefit.
 
+      # No `cache: pip` — on a persistent self-hosted runner the cache
+      # restore/save only adds startup time.
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          cache: pip
 
       - name: Install dependencies
         shell: powershell
-        run: pip install -r requirements.txt
+        run: pip install --disable-pip-version-check -q -r requirements.txt
 
-      # id is required so the Discord steps below can inspect this step's outcome.
+      - name: Ensure shared state dir exists
+        shell: powershell
+        run: New-Item -ItemType Directory -Force -Path $env:PERSISTENT_STATE_DIR | Out-Null
+
+      # Exit codes: 0 = clean handoff (successor already dispatched) or
+      # standby gave up; 2 = could not hand off; 3 = stopped by signal;
+      # anything else = crash. Every non-zero outcome triggers the fallback
+      # restart below.
       - name: Run tracker
         id: run_tracker
         shell: powershell
         run: python tracker.py
 
-      - name: Restart workflow
+      # FALLBACK ONLY — see header. Skipped after a clean handoff.
+      - name: Restart workflow (fallback)
         id: restart
-        if: always()
+        if: always() && steps.run_tracker.outcome != 'success'
         shell: powershell
         run: |
           $pat     = "${{ secrets.GH_PAT }}"
@@ -187,12 +144,9 @@ jobs:
           $body = @{ ref = "main" } | ConvertTo-Json
           $url  = "https://api.github.com/repos/$repo/actions/workflows/tracker.yml/dispatches"
           Invoke-RestMethod -Uri $url -Method POST -Headers $headers -Body $body -ContentType "application/json"
-          Write-Host "New workflow run triggered."
+          Write-Host "New workflow run triggered (fallback)."
 
       # ── Discord: error notification ───────────────────────────────────────────
-      # Fires when "Run tracker" exits with a non-zero code (exit code 1).
-      # steps.run_tracker.outcome == 'failure' is the correct way to detect this —
-      # it is set by GitHub Actions when the step's process exits non-zero.
       - name: Notify Discord — tracker error
         if: always() && steps.run_tracker.outcome == 'failure'
         shell: powershell
@@ -204,8 +158,8 @@ jobs:
             content = "@here"
             embeds  = @(
               [ordered]@{
-                title       = "[ERROR] Tracker crashed - exit code 1"
-                description = "``tracker.py`` exited with a non-zero code. The 6-hour cycle was interrupted and data collection has stopped until the workflow restarts."
+                title       = "[ERROR] Tracker crashed - non-zero exit"
+                description = "``tracker.py`` exited with a non-zero code. The fallback restart was triggered; check the run log for the cause."
                 color       = 15548997   # red (#ED4245)
                 fields      = @(
                   [ordered]@{ name = "Run"; value = "[$runId]($runUrl)"; inline = $true }
@@ -222,13 +176,11 @@ jobs:
             -ContentType "application/json"
           Write-Host "Discord error notification sent."
 
-      # ── Discord: successful restart notification ──────────────────────────────
-      # Fires when the 6-hour cycle completed normally AND the "Restart workflow"
-      # step succeeded (a new cycle was dispatched). Both conditions must be true:
-      #   - steps.run_tracker.outcome == 'success'  → tracker ran its full 6h
-      #   - steps.restart.outcome     == 'success'  → new cycle was triggered
-      - name: Notify Discord — cycle complete, restarting
-        if: always() && (steps.run_tracker.outcome == 'cancelled' || steps.run_tracker.outcome == 'success') && steps.restart.outcome == 'success'
+      # ── Discord: successful handoff / restart notification ────────────────────
+      # Clean handoff: run_tracker succeeded (successor was dispatched by
+      # tracker.py itself). Cancelled run: only if the fallback restart worked.
+      - name: Notify Discord — cycle complete, successor running
+        if: always() && (steps.run_tracker.outcome == 'success' || (steps.run_tracker.outcome == 'cancelled' && steps.restart.outcome == 'success'))
         shell: powershell
         run: |
           $repo      = "${{ github.repository }}"
@@ -239,8 +191,8 @@ jobs:
             content = "@here"
             embeds  = @(
               [ordered]@{
-                title       = "[OK] 6-hour cycle complete - new cycle started"
-                description = "``tracker.py`` completed its 6-hour run successfully. A new workflow cycle has been dispatched and data collection continues."
+                title       = "[OK] Run complete - successor took over"
+                description = "``tracker.py`` finished its planned run and handed over to the next workflow run. Data collection continues."
                 color       = 5763719   # green (#57F287)
                 fields      = @(
                   [ordered]@{ name = "Completed run"; value = "[$runId]($runUrl)"; inline = $true }
@@ -255,4 +207,4 @@ jobs:
             -Method      POST `
             -Body        $body `
             -ContentType "application/json"
-          Write-Host "Discord restart notification sent."
+          Write-Host "Discord handoff notification sent."
