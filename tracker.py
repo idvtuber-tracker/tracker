@@ -17,6 +17,7 @@ import logging
 import signal
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -61,10 +62,48 @@ ANALYTICS_MISS_TOLERANCE   = int(os.environ.get("ANALYTICS_MISS_TOLERANCE", "3")
 # Default: 600s (10 minutes). Lower = tighter detection, more API calls.
 UPCOMING_POLL_WINDOW_SEC   = int(os.environ.get("UPCOMING_POLL_WINDOW_SEC", "600"))
 
+# ── Fast channel scan ──────────────────────────────────────────────────────────
+# Number of threads used for the activities.list channel scan. Each thread gets
+# its own API client (httplib2 is not thread-safe). 8 is a safe default; raise
+# to 12-16 if the "Channel scan completed" log line is still slow, but watch
+# for rate-limit errors.
+SCAN_WORKERS               = int(os.environ.get("SCAN_WORKERS", "8"))
+
+# ── Overlapping handoff between consecutive workflow runs ─────────────────────
+# Each run lives for MAX_RUNTIME_SEC, then hands over to a successor that was
+# started HANDOFF_LEAD_SEC earlier and has already warmed up in standby. The
+# two runs coordinate through a file lock + a "ready" marker in
+# PERSISTENT_STATE_DIR, so BOTH runner services must see the same directory
+# (set PERSISTENT_STATE_DIR explicitly in tracker.yml, e.g. C:\idvt-state).
+MAX_RUNTIME_SEC            = int(os.environ.get("MAX_RUNTIME_SEC", "5400"))
+HANDOFF_LEAD_SEC           = int(os.environ.get("HANDOFF_LEAD_SEC", "420"))
+# If the successor never reports ready (e.g. second runner offline), keep
+# tracking for up to this long past MAX_RUNTIME_SEC instead of leaving a hole.
+HANDOFF_GRACE_SEC          = int(os.environ.get("HANDOFF_GRACE_SEC", "600"))
+STANDBY_TIMEOUT_SEC        = int(os.environ.get("STANDBY_TIMEOUT_SEC", "1800"))
+STATE_DIR = os.environ.get("PERSISTENT_STATE_DIR") or os.path.dirname(os.path.abspath(__file__))
+os.makedirs(STATE_DIR, exist_ok=True)
+LOCK_FILE  = os.path.join(STATE_DIR, "tracker.lock")
+READY_FILE = os.path.join(STATE_DIR, "successor_ready")
+if not os.environ.get("PERSISTENT_STATE_DIR"):
+    log.warning("PERSISTENT_STATE_DIR not set — using %s. Overlapping handoff only "
+                "works if every runner shares the same state directory.", STATE_DIR)
+
 
 # ── YouTube API client ─────────────────────────────────────────────────────────
 youtube = build("youtube", "v3", developerKey=YOUTUBE_API_KEY)
 log.info("YouTube API client initialised.")
+
+_tls = threading.local()
+
+
+def _client():
+    """Per-thread API client (httplib2 connections must not be shared)."""
+    yt = getattr(_tls, "yt", None)
+    if yt is None:
+        yt = build("youtube", "v3", developerKey=YOUTUBE_API_KEY)
+        _tls.yt = yt
+    return yt
 
 # ── timezone helpers ──────────────────────────────────────────────────────────
 from datetime import timedelta
@@ -480,59 +519,218 @@ def save_to_csv(row: dict) -> None:
 # YOUTUBE API HELPERS
 # ══════════════════════════════════════════════════════════════════════════════
 
-def find_live_videos(channel_id: str) -> list[dict]:
+# Video IDs already seen as neither live nor upcoming. A video that has become
+# a normal upload / finished VOD never goes live again, so there is no point
+# re-fetching it on every 15-minute scan.
+_not_live_cache: set[str] = set()
+
+
+def list_recent_video_ids(channel_id: str) -> Optional[list[str]]:
     """
-    Use activities.list (1 unit) instead of search.list (100 units)
-    to detect live streams on a channel.
-    If the daily quota is exhausted, API calls are paused until it resets.
+    activities.list (1 unit) for one channel. Returns the recent upload video
+    IDs, or None if the call failed / quota is exhausted (so the caller can
+    tell "no videos" apart from "could not check").
+    Safe to call from worker threads.
     """
-    results = []
     if _quota_paused():
-        return results
+        return None
     try:
-        resp = youtube.activities().list(
-            part="snippet,contentDetails",
+        resp = _client().activities().list(
+            part="contentDetails",
             channelId=channel_id,
             maxResults=10,
         ).execute()
-
+        ids = []
         for item in resp.get("items", []):
-            details = item.get("contentDetails", {})
-            upload  = details.get("upload", {})
-            video_id = upload.get("videoId")
-            if not video_id:
-                continue
-
-            video_resp = youtube.videos().list(
-                part="snippet,liveStreamingDetails",
-                id=video_id,
-            ).execute()
-            video_items = video_resp.get("items", [])
-            if not video_items:
-                continue
-
-            snippet          = video_items[0].get("snippet", {})
-            live_details     = video_items[0].get("liveStreamingDetails", {})
-            broadcast_status = snippet.get("liveBroadcastContent")
-            if broadcast_status not in ("live", "upcoming"):
-                continue
-
-            results.append({
-                "video_id":        video_id,
-                "channel_id":      channel_id,
-                "channel_name":    snippet.get("channelTitle", ""),
-                "video_title":     snippet.get("title", ""),
-                "stream_status":   broadcast_status,
-                "scheduled_start": live_details.get("scheduledStartTime"),
-            })
-        return results
-
+            vid = item.get("contentDetails", {}).get("upload", {}).get("videoId")
+            if vid:
+                ids.append(vid)
+        return ids
     except HttpError as e:
         if _is_quota_error(e):
             _handle_quota_error()
-            return results
-        log.error("activities API error for %s: %s", channel_id, e)
-        return results
+        else:
+            log.error("activities API error for %s: %s", channel_id, e)
+        return None
+    except Exception as e:
+        log.error("activities unexpected error for %s: %s", channel_id, e)
+        return None
+
+
+def _fetch_state_batch(batch: list[str]) -> Optional[dict]:
+    if _quota_paused():
+        return None
+    try:
+        resp = _client().videos().list(
+            part="snippet,liveStreamingDetails",
+            id=",".join(batch),
+        ).execute()
+        return {item["id"]: item for item in resp.get("items", [])}
+    except HttpError as e:
+        if _is_quota_error(e):
+            _handle_quota_error()
+        else:
+            log.error("videos.list error during scan: %s", e)
+        return None
+    except Exception as e:
+        log.error("videos.list unexpected error during scan: %s", e)
+        return None
+
+
+def fetch_video_states(video_ids: list[str]) -> Optional[dict]:
+    """Batched (50/call), parallel videos.list. None if any batch failed."""
+    batches = [video_ids[i:i + 50] for i in range(0, len(video_ids), 50)]
+    out: dict = {}
+    with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
+        for res in pool.map(_fetch_state_batch, batches):
+            if res is None:
+                return None
+            out.update(res)
+    return out
+
+
+def discover_all() -> tuple[dict[str, dict], int]:
+    """
+    Scan every tracked channel for live/upcoming streams.
+
+    Replaces the old sequential per-channel find_live_videos() loop, which made
+    one activities.list call per channel plus up to 10 single-video
+    videos.list calls per channel. Now:
+      1. activities.list runs in parallel across channels (1 unit each);
+      2. every candidate video ID is de-duplicated, minus the known-not-live
+         cache, and checked with batched videos.list calls (50 IDs / call).
+
+    Returns (discovered {video_id: stream_dict}, failed_call_count). A non-zero
+    failed count means the result may be incomplete — callers must not treat
+    streams missing from it as ended.
+    """
+    ch_to_ids: dict[str, list[str]] = {}
+    failed = 0
+    with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
+        for ch, ids in zip(CHANNEL_IDS, pool.map(list_recent_video_ids, CHANNEL_IDS)):
+            if ids is None:
+                failed += 1
+            else:
+                ch_to_ids[ch] = ids
+
+    wanted = sorted({v for ids in ch_to_ids.values() for v in ids} - _not_live_cache)
+    states = fetch_video_states(wanted) if wanted else {}
+    if states is None:
+        return {}, failed + 1
+
+    discovered: dict[str, dict] = {}
+    for ch, ids in ch_to_ids.items():
+        for vid in ids:
+            if vid in _not_live_cache:
+                continue
+            item = states.get(vid)
+            if item is None:                      # deleted / private
+                _not_live_cache.add(vid)
+                continue
+            snippet = item.get("snippet", {})
+            status  = snippet.get("liveBroadcastContent")
+            if status not in ("live", "upcoming"):
+                _not_live_cache.add(vid)
+                continue
+            discovered[vid] = {
+                "video_id":        vid,
+                "channel_id":      ch,
+                "channel_name":    snippet.get("channelTitle", ""),
+                "video_title":     snippet.get("title", ""),
+                "stream_status":   status,
+                "scheduled_start": item.get("liveStreamingDetails", {}).get("scheduledStartTime"),
+            }
+    return discovered, failed
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RUN HANDOFF (overlapping consecutive workflow runs)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class HandoffLock:
+    """
+    Cross-process exclusive lock on a file. Only the run holding it writes to
+    the DB. The OS releases it automatically if the process dies, so a crashed
+    run can never leave the lock stuck. Works on Windows (msvcrt) and POSIX.
+    """
+    def __init__(self, path: str):
+        self.path = path
+        self.f = None
+
+    def try_acquire(self) -> bool:
+        if self.f is None:
+            self.f = open(self.path, "a+b")
+            if os.fstat(self.f.fileno()).st_size == 0:
+                self.f.write(b"x")
+                self.f.flush()
+        try:
+            self.f.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(self.f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def release(self) -> None:
+        try:
+            if self.f:
+                self.f.close()
+                self.f = None
+        except Exception:
+            pass
+
+
+def _touch(path: str) -> None:
+    try:
+        with open(path, "w") as f:
+            f.write(str(time.time()))
+    except OSError as e:
+        log.warning("Could not touch %s: %s", path, e)
+
+
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def successor_ready() -> bool:
+    """True if a standby successor has refreshed the ready marker recently."""
+    try:
+        return time.time() - os.path.getmtime(READY_FILE) < 30
+    except OSError:
+        return False
+
+
+def dispatch_successor() -> bool:
+    """Start the next tracker.yml run (workflow_dispatch). True on success."""
+    pat  = os.environ.get("GH_PAT", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not pat or not repo:
+        log.error("GH_PAT / GITHUB_REPOSITORY missing — cannot dispatch successor.")
+        return False
+    try:
+        r = requests.post(
+            f"https://api.github.com/repos/{repo}/actions/workflows/tracker.yml/dispatches",
+            headers={
+                "Authorization":        f"Bearer {pat}",
+                "Accept":               "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            json={"ref": os.environ.get("TRACKER_REF", "main")},
+            timeout=15,
+        )
+        if r.status_code == 204:
+            return True
+        log.error("Successor dispatch failed: %s %s", r.status_code, r.text)
+    except Exception as e:
+        log.warning("Successor dispatch error: %s", e)
+    return False
 
 
 def check_upcoming_went_live(video_ids: list[str]) -> dict[str, str]:
@@ -822,7 +1020,7 @@ def _run_dashboard_in_background() -> None:
     t.start()
 
 
-def run() -> None:
+def run() -> int:
     log.info("Tracker starting. Monitoring channels: %s", CHANNEL_IDS)
     if AIVEN_DATABASE_URL:
         init_db()
@@ -841,6 +1039,58 @@ def run() -> None:
     else:
         channel_tables: dict[str, str] = {}
 
+    # ── Handoff: become the active tracker, or warm up in standby ─────────────
+    # If a predecessor run still holds the lock we do NOT write anything yet.
+    # Instead we run one full (fast) scan to prime caches and learn which
+    # streams are live, keep refreshing a "ready" marker so the predecessor
+    # knows it may exit, and block until the lock is released. Takeover then
+    # happens within ~1s with analytics for known live streams in the very
+    # first cycle.
+    lock = HandoffLock(LOCK_FILE)
+    first_cycle_after_takeover = False
+    if lock.try_acquire():
+        _remove(READY_FILE)                  # clear any stale marker
+    else:
+        log.info("Standby: predecessor still tracking — warming up.")
+        _touch(READY_FILE)
+        try:
+            warm, warm_failed = discover_all()
+            if not warm_failed:
+                known_streams = warm
+            log.info("Warm-up scan done: %d stream(s) known.", len(warm))
+        except Exception as e:
+            log.warning("Warm-up scan failed: %s", e)
+        standby_start = time.monotonic()
+        while _running and not lock.try_acquire():
+            _touch(READY_FILE)
+            if time.monotonic() - standby_start > STANDBY_TIMEOUT_SEC:
+                log.warning("Standby timed out after %ds — predecessor still holds "
+                            "the lock; exiting without taking over.", STANDBY_TIMEOUT_SEC)
+                return 0
+            time.sleep(1)
+        if not _running:
+            lock.release()
+            return 3
+        _remove(READY_FILE)
+        log.info("Lock acquired — taking over tracking (%d known stream(s)).", len(known_streams))
+        # Make sure every channel with a known stream has a table before the
+        # first analytics write.
+        if AIVEN_DATABASE_URL:
+            for s_ in known_streams.values():
+                ch_ = s_["channel_id"]
+                if ch_ not in channel_tables:
+                    tbl_ = init_channel_table(ch_, s_["channel_name"])
+                    if tbl_:
+                        channel_tables[ch_] = tbl_
+        if known_streams:
+            # Skip the scan on the first iteration so analytics start at once,
+            # then rescan immediately afterwards (see end of the cycle).
+            first_cycle_after_takeover = True
+
+    run_started          = time.monotonic()
+    successor_dispatched = False
+    exit_code            = 3   # overwritten below on a clean handoff
+
     last_deploy_time  = datetime.now(timezone.utc)
     # How often to fire the dashboard deploy dispatch (seconds). Default 900s
     # = 15 min, matching the dashboard's target update window. REGEN_INTERVAL_SEC
@@ -848,12 +1098,32 @@ def run() -> None:
     # inside the dashboard repo's own GH Actions workflow is now the only
     # place dashboard generation happens, triggered by this dispatch.
     DEPLOY_INTERVAL_SEC = int(os.environ.get("DEPLOY_INTERVAL_SEC", "900"))
-    channel_poll_counter = 0
+    channel_poll_counter = 1 if first_cycle_after_takeover else 0
     cycle_num = 0
 
     log.info("Scanning for streams…")
 
     while _running:
+        # ── planned lifetime / handoff ────────────────────────────────────
+        age = time.monotonic() - run_started
+        if not successor_dispatched and age >= MAX_RUNTIME_SEC - HANDOFF_LEAD_SEC:
+            successor_dispatched = dispatch_successor()
+            log.info("Successor dispatch %s.",
+                     "sent" if successor_dispatched else "FAILED (will retry)")
+        if age >= MAX_RUNTIME_SEC and successor_dispatched and successor_ready():
+            log.info("Successor is ready — handing off after %.0f min.", age / 60)
+            exit_code = 0
+            break
+        if age >= MAX_RUNTIME_SEC + HANDOFF_GRACE_SEC:
+            if successor_dispatched:
+                log.warning("Successor never became ready — exiting anyway; "
+                            "workflow fallback will restart.")
+            else:
+                log.error("Could not dispatch a successor — exiting non-zero so "
+                          "the workflow fallback restarts the tracker.")
+            exit_code = 2
+            break
+
         # Daily quota exhausted: wait for the reset instead of calling the API.
         if _quota_paused():
             channel_poll_counter = 0   # rescan channels as soon as we resume
@@ -862,25 +1132,23 @@ def run() -> None:
 
         try:
             # ── activities.list channel scan (every POLL_INTERVAL_SEC) ────
-            # Timed separately from the rest of the cycle. The scan is a long
-            # sequential HTTP loop (up to 2 minutes for 209 channels) and is
+            # Timed separately from the rest of the cycle. The scan is a parallel
+            # batched HTTP pass (seconds, previously minutes) and is
             # excluded from the slow-cycle elapsed window so the alert only
             # fires for problems in the analytics/DB/dashboard work, not for
             # the expected scan cost.
             if channel_poll_counter == 0:
                 scan_start = datetime.now(timezone.utc)
-                discovered: dict[str, dict] = {}
-                for ch in CHANNEL_IDS:
-                    for s in find_live_videos(ch):
-                        vid = s["video_id"]
-                        discovered[vid] = s
-                        if AIVEN_DATABASE_URL and ch not in channel_tables:
-                            channel_tables[ch] = init_channel_table(
-                                ch, s["channel_name"]
-                            )
-                        if vid not in known_streams:
-                            log.info("New stream detected (activities): %s — %s [%s]",
-                                     s["channel_name"], s["video_title"], s["stream_status"])
+                discovered, scan_failed = discover_all()
+                for vid, s in discovered.items():
+                    ch = s["channel_id"]
+                    if AIVEN_DATABASE_URL and ch not in channel_tables:
+                        tbl = init_channel_table(ch, s["channel_name"])
+                        if tbl:
+                            channel_tables[ch] = tbl
+                    if vid not in known_streams:
+                        log.info("New stream detected (activities): %s — %s [%s]",
+                                 s["channel_name"], s["video_title"], s["stream_status"])
                 # Streams present in known_streams but absent from this scan's
                 # discovered set have stopped being reported as live/upcoming
                 # by activities.list. This is the ONLY place such streams are
@@ -903,7 +1171,10 @@ def run() -> None:
                 # row with stream_status="vod" before discarding it.
                 # If quota ran out mid-scan, `discovered` is incomplete — don't
                 # treat missing streams as ended; keep the previous state.
-                scan_incomplete = _quota_paused()
+                scan_incomplete = bool(scan_failed) or _quota_paused()
+                if scan_failed:
+                    log.warning("Channel scan had %d failed call(s) — keeping previously "
+                                "known streams and only adding new ones.", scan_failed)
                 ended_ids = [] if scan_incomplete else [vid for vid in known_streams if vid not in discovered
                              and known_streams[vid].get("stream_status") == "live"]
                 if ended_ids:
@@ -939,6 +1210,9 @@ def run() -> None:
                         log.info("Stream ended (was not live, no row needed): %s", vid)
                 if not scan_incomplete:
                     known_streams = discovered
+                else:
+                    for vid, s in discovered.items():
+                        known_streams.setdefault(vid, s)
                 scan_elapsed = (datetime.now(timezone.utc) - scan_start).total_seconds()
                 log.info(
                     "Channel scan completed: %d channel(s), %d stream(s) found in %.1fs.",
@@ -1135,6 +1409,13 @@ def run() -> None:
         # live or how long the dashboard regeneration takes.
         elapsed   = (datetime.now(timezone.utc) - cycle_start).total_seconds()
         remaining = max(0.0, STREAM_POLL_SEC - elapsed)
+        if first_cycle_after_takeover:
+            # Analytics for the warm-up streams are in; now run the real scan
+            # right away (no sleep) to catch anything that started/ended
+            # while this run was in standby.
+            first_cycle_after_takeover = False
+            channel_poll_counter = 0
+            remaining = 0.0
         cycle_num += 1
         log.info(
             "Cycle %d: %.1fs work + %.1fs sleep = %.1fs total | "
@@ -1147,7 +1428,10 @@ def run() -> None:
             _notify_slow_cycle(elapsed, cycle_num)
         time.sleep(remaining)
 
-    log.info("Tracker stopped.")
+    lock.release()
+    log.info("Tracker stopped (exit code %d).", exit_code)
+    return exit_code
+
 
 if __name__ == "__main__":
-    run()
+    sys.exit(run())
