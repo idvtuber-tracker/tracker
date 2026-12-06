@@ -1,0 +1,51 @@
+name: Tracker Housekeeping
+
+# Moved out of tracker.yml so deleting old runs no longer sits on the
+# tracker's startup path. Runs on a GitHub-hosted runner every 30 minutes.
+#
+# Runs now end cleanly (exit 0) every ~90 minutes instead of being cancelled
+# at a wall, so the old "cancelled and >= 5500s" filter would never match.
+# This keeps the newest KEEP completed runs of tracker.yml and deletes the
+# rest. Only status=completed runs are listed, so an in-progress run (the
+# active tracker or its standby successor) is never touched.
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tracker-housekeeping
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete old completed tracker runs
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          REPO:   ${{ github.repository }}
+          KEEP:   "5"
+        run: |
+          HEADERS=(-H "Authorization: Bearer $GH_PAT"
+                   -H "Accept: application/vnd.github+json"
+                   -H "X-GitHub-Api-Version: 2022-11-28")
+          RUNS=$(curl -s "${HEADERS[@]}" \
+            "https://api.github.com/repos/$REPO/actions/workflows/tracker.yml/runs?status=completed&per_page=100" \
+            | python3 -c "
+          import sys, json, os
+          keep = int(os.environ['KEEP'])
+          runs = json.load(sys.stdin).get('workflow_runs', [])
+          for r in runs[keep:]:
+              print(r['id'])
+          ")
+          for RUN_ID in $RUNS; do
+            curl -s -X DELETE "${HEADERS[@]}" \
+              "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID"
+            echo "Deleted run $RUN_ID"
+          done
+          echo "Housekeeping complete."
