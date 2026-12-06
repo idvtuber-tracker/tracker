@@ -1,13 +1,9 @@
 name: Tracker Housekeeping
 
-# Moved out of tracker.yml so deleting old runs no longer sits on the
-# tracker's startup path. Runs on a GitHub-hosted runner every 30 minutes.
-#
-# Runs now end cleanly (exit 0) every ~90 minutes instead of being cancelled
-# at a wall, so the old "cancelled and >= 5500s" filter would never match.
-# This keeps the newest KEEP completed runs of tracker.yml and deletes the
-# rest. Only status=completed runs are listed, so an in-progress run (the
-# active tracker or its standby successor) is never touched.
+# Old-run cleanup moved out of tracker.yml so it no longer delays startup.
+# Same rule as before: delete only runs that were CANCELLED after running
+# 5500+ seconds (i.e. hit the runner wall). Only completed runs are listed, so
+# an in-progress run is never touched.
 
 on:
   schedule:
@@ -25,11 +21,10 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     steps:
-      - name: Delete old completed tracker runs
+      - name: Delete old wall-hit tracker runs
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
           REPO:   ${{ github.repository }}
-          KEEP:   "5"
         run: |
           HEADERS=(-H "Authorization: Bearer $GH_PAT"
                    -H "Accept: application/vnd.github+json"
@@ -37,15 +32,18 @@ jobs:
           RUNS=$(curl -s "${HEADERS[@]}" \
             "https://api.github.com/repos/$REPO/actions/workflows/tracker.yml/runs?status=completed&per_page=100" \
             | python3 -c "
-          import sys, json, os
-          keep = int(os.environ['KEEP'])
-          runs = json.load(sys.stdin).get('workflow_runs', [])
-          for r in runs[keep:]:
-              print(r['id'])
+          import sys, json
+          from datetime import datetime
+          for r in json.load(sys.stdin).get('workflow_runs', []):
+              if r.get('conclusion') != 'cancelled':
+                  continue
+              c = datetime.fromisoformat(r['created_at'].replace('Z', '+00:00'))
+              u = datetime.fromisoformat(r['updated_at'].replace('Z', '+00:00'))
+              if (u - c).total_seconds() >= 5500:
+                  print(r['id'])
           ")
           for RUN_ID in $RUNS; do
-            curl -s -X DELETE "${HEADERS[@]}" \
-              "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID"
+            curl -s -X DELETE "${HEADERS[@]}" "https://api.github.com/repos/$REPO/actions/runs/$RUN_ID"
             echo "Deleted run $RUN_ID"
           done
           echo "Housekeeping complete."
