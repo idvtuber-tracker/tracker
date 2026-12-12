@@ -1,14 +1,12 @@
 name: YouTube Livestream Tracker
 
-# SINGLE-RUNNER VERSION (rolled back from the two-runner handoff).
-# Same structure as the original working workflow. What is different:
-#   * tracker.py scans channels in parallel with batched API calls (seconds
-#     instead of minutes) and restores live streams from the previous run, so
-#     analytics resume in the first cycle after a restart.
-#   * Startup is trimmed: no git-credentials step, no pip cache restore, and
-#     old-run cleanup moved to tracker_housekeeping.yml.
-# The two-runner handoff still exists in tracker.py but is OFF
-# (HANDOFF_ENABLED=0). Do not turn it on until two runners work reliably.
+# SINGLE-RUNNER VERSION.
+#   * track    (self-hosted)  — runs tracker.py, then re-dispatches this workflow.
+#   * post-run (ubuntu-latest) — starts when `track` ends for ANY reason and:
+#       1. deletes old wall-hit runs (formerly tracker_housekeeping.yml)
+#       2. acts as a dead-man's switch: stays silent if a new run is healthy
+#          within WATCHDOG_TIMEOUT_MIN, otherwise sends a Discord alert.
+# The two-runner handoff still exists in tracker.py but is OFF (HANDOFF_ENABLED=0).
 on:
   workflow_dispatch:
 
@@ -26,25 +24,21 @@ jobs:
       GH_PAT:               ${{ secrets.GH_PAT }}
       GITHUB_REPOSITORY:    ${{ github.repository }}
 
-      # tracker.py's deploy_dashboard() fires a repository_dispatch
-      # "deploy-dashboard" event on this repo every DEPLOY_INTERVAL_SEC while
-      # any stream is live (triggers deploy_dashboard_live.yml there).
       DASHBOARD_REPO:       idvtuber-tracker/dashboard
 
       CSV_OUTPUT_PATH:      analytics.csv
       POLL_INTERVAL_SEC:    "900"
-      DEPLOY_INTERVAL_SEC:  "900"   # deploy to Pages every 15 minutes
+      DEPLOY_INTERVAL_SEC:  "900"
       STREAM_POLL_SEC:      "60"
       MAX_HISTORY_POINTS:   "60"
       PYTHONUTF8:           "1"
       PYTHONIOENCODING:     "utf-8"
 
-      # ── Fast scan + restart restore ───────────────────────────────────────
-      # Folder OUTSIDE the workspace (checkout wipes the workspace each run).
       PERSISTENT_STATE_DIR: C:\idvt-state
-      HANDOFF_ENABLED:      "0"      # two-runner handoff OFF
-      SCAN_WORKERS:         "8"      # parallel activities.list threads
+      HANDOFF_ENABLED:      "0"
+      SCAN_WORKERS:         "8"
 
+      # tracker.py still uses these for slow-cycle warnings
       DISCORD_WEBHOOK:           ${{ secrets.DISCORD_WEBHOOK }}
       SLOW_CYCLE_THRESHOLD_SEC:  "60"
 
@@ -77,11 +71,6 @@ jobs:
           repository: idvtuber-tracker/tracker
           token: ${{ secrets.GH_PAT }}
 
-      # (Removed: "Force git remote URL with PAT" — tracker.py performs no git
-      # operations, and it only wrote the PAT to .git-credentials.)
-
-      # No `cache: pip` — on a persistent self-hosted runner the cache
-      # restore/save only adds startup time.
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
@@ -95,13 +84,14 @@ jobs:
         shell: powershell
         run: New-Item -ItemType Directory -Force -Path $env:PERSISTENT_STATE_DIR | Out-Null
 
+      # The watchdog looks for this exact step name ("Run tracker") on the
+      # job named "track" — rename them together or not at all.
       - name: Run tracker
         id: run_tracker
         shell: powershell
         run: python tracker.py
 
       - name: Restart workflow
-        id: restart
         if: always()
         shell: powershell
         run: |
@@ -117,63 +107,165 @@ jobs:
           Invoke-RestMethod -Uri $url -Method POST -Headers $headers -Body $body -ContentType "application/json"
           Write-Host "New workflow run triggered."
 
-      # failure() also catches setup-step failures (checkout, Python, pip),
-      # not just a crash of tracker.py.
-      - name: Notify Discord — tracker error
-        if: failure()
-        shell: powershell
-        run: |
-          $repo   = "${{ github.repository }}"
-          $runId  = "${{ github.run_id }}"
-          $runUrl = "https://github.com/$repo/actions/runs/$runId"
-          $body   = [ordered]@{
-            content = "@here"
-            embeds  = @(
-              [ordered]@{
-                title       = "[ERROR] Tracker run failed"
-                description = "A step failed (tracker.py or its setup). The workflow restart was still triggered; check the run log for the cause."
-                color       = 15548997   # red (#ED4245)
-                fields      = @(
-                  [ordered]@{ name = "Run"; value = "[$runId]($runUrl)"; inline = $true }
-                  [ordered]@{ name = "Repository"; value = $repo; inline = $true }
-                )
-                footer      = [ordered]@{ text = "IDVTuber Tracker" }
-              }
-            )
-          } | ConvertTo-Json -Depth 10
-          Invoke-RestMethod `
-            -Uri         "${{ secrets.DISCORD_WEBHOOK }}" `
-            -Method      POST `
-            -Body        $body `
-            -ContentType "application/json"
-          Write-Host "Discord error notification sent."
+  post-run:
+    name: Housekeeping and restart watchdog
+    needs: track
+    if: always()          # also runs when `track` failed, was cancelled, or the runner was lost
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
-      - name: Notify Discord — cycle complete, restarting
-        if: always() && (steps.run_tracker.outcome == 'cancelled' || steps.run_tracker.outcome == 'success') && steps.restart.outcome == 'success'
-        shell: powershell
+    env:
+      GH_PAT:                 ${{ secrets.GH_PAT }}
+      DISCORD_WEBHOOK:        ${{ secrets.DISCORD_WEBHOOK }}
+      REPO:                   ${{ github.repository }}
+      RUN_ID:                 ${{ github.run_id }}
+      TRACK_RESULT:           ${{ needs.track.result }}
+
+      # ── Watchdog tuning ────────────────────────────────────────────────
+      WATCHDOG_TIMEOUT_MIN:   "10"   # alert if no healthy new run within this long
+      WATCHDOG_STABLE_SEC:    "120"  # "Run tracker" must have been running this long
+      WATCHDOG_RECOVERY_MIN:  "60"   # after an alert, keep watching this long for a recovery notice (0 = off)
+
+    steps:
+      - name: Delete old wall-hit tracker runs
+        continue-on-error: true      # housekeeping failure must never block the watchdog
         run: |
-          $repo      = "${{ github.repository }}"
-          $runId     = "${{ github.run_id }}"
-          $runUrl    = "https://github.com/$repo/actions/runs/$runId"
-          $timestamp = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm") + " UTC"
-          $body      = [ordered]@{
-            content = "@here"
-            embeds  = @(
-              [ordered]@{
-                title       = "[OK] Cycle complete - new cycle started"
-                description = "``tracker.py`` completed its run. A new workflow cycle has been dispatched and data collection continues."
-                color       = 5763719   # green (#57F287)
-                fields      = @(
-                  [ordered]@{ name = "Completed run"; value = "[$runId]($runUrl)"; inline = $true }
-                  [ordered]@{ name = "Timestamp"; value = $timestamp; inline = $true }
-                )
-                footer      = [ordered]@{ text = "IDVTuber Tracker" }
-              }
-            )
-          } | ConvertTo-Json -Depth 10
-          Invoke-RestMethod `
-            -Uri         "${{ secrets.DISCORD_WEBHOOK }}" `
-            -Method      POST `
-            -Body        $body `
-            -ContentType "application/json"
-          Write-Host "Discord restart notification sent."
+          python3 - <<'PY'
+          import os, json, urllib.request
+          from datetime import datetime
+
+          repo, pat = os.environ["REPO"], os.environ["GH_PAT"]
+          hdr = {"Authorization": f"Bearer {pat}",
+                 "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28",
+                 "User-Agent": "idvt-housekeeping"}
+
+          def call(url, method="GET"):
+              req = urllib.request.Request(url, headers=hdr, method=method)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r) if method == "GET" else None
+
+          base = f"https://api.github.com/repos/{repo}/actions"
+          runs = call(f"{base}/workflows/tracker.yml/runs?status=completed&per_page=100")["workflow_runs"]
+          deleted = 0
+          for r in runs:
+              if r.get("conclusion") != "cancelled":
+                  continue
+              c = datetime.fromisoformat(r["created_at"].replace("Z", "+00:00"))
+              u = datetime.fromisoformat(r["updated_at"].replace("Z", "+00:00"))
+              if (u - c).total_seconds() >= 5500:
+                  call(f"{base}/runs/{r['id']}", method="DELETE")
+                  print("Deleted run", r["id"])
+                  deleted += 1
+          print(f"Housekeeping complete. Deleted {deleted} run(s).")
+          PY
+
+      - name: Watchdog — alert if the tracker does not restart
+        run: |
+          python3 - <<'PY'
+          import os, json, sys, time, urllib.request
+          from datetime import datetime, timezone
+
+          REPO     = os.environ["REPO"]
+          CURRENT  = int(os.environ["RUN_ID"])
+          PAT      = os.environ["GH_PAT"]
+          HOOK     = os.environ.get("DISCORD_WEBHOOK", "")
+          TIMEOUT  = int(os.environ["WATCHDOG_TIMEOUT_MIN"]) * 60
+          STABLE   = int(os.environ["WATCHDOG_STABLE_SEC"])
+          RECOVER  = int(os.environ["WATCHDOG_RECOVERY_MIN"]) * 60
+          RESULT   = os.environ.get("TRACK_RESULT", "unknown")
+          POLL_SEC = 30
+          RUN_URL  = f"https://github.com/{REPO}/actions/runs/{CURRENT}"
+
+          GH_HDR = {"Authorization": f"Bearer {PAT}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "idvt-watchdog"}
+
+          def gh(path):
+              req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/{path}", headers=GH_HDR)
+              with urllib.request.urlopen(req, timeout=20) as r:
+                  return json.load(r)
+
+          def parse(ts):
+              return datetime.fromisoformat(ts.replace("Z", "+00:00"))
+
+          def healthy_successor():
+              """A newer run whose 'Run tracker' step has been running >= STABLE seconds."""
+              try:
+                  runs = gh("actions/workflows/tracker.yml/runs?per_page=10")["workflow_runs"]
+                  for run in runs:
+                      if run["id"] <= CURRENT or run["status"] != "in_progress":
+                          continue
+                      for job in gh(f"actions/runs/{run['id']}/jobs")["jobs"]:
+                          if job["name"] != "track":
+                              continue
+                          for step in job.get("steps", []):
+                              if (step["name"] == "Run tracker"
+                                      and step["status"] == "in_progress"
+                                      and step.get("started_at")):
+                                  age = (datetime.now(timezone.utc) - parse(step["started_at"])).total_seconds()
+                                  if age >= STABLE:
+                                      return run
+              except Exception as e:
+                  print("GitHub API error (will retry):", e)
+              return None
+
+          def discord(embed, mention=False):
+              if not HOOK:
+                  print("DISCORD_WEBHOOK not set — skipping notification.")
+                  return
+              body = {"embeds": [embed]}
+              if mention:
+                  body["content"] = "@here"
+              req = urllib.request.Request(
+                  HOOK, data=json.dumps(body).encode(), method="POST",
+                  headers={"Content-Type": "application/json", "User-Agent": "idvt-watchdog"})
+              try:
+                  urllib.request.urlopen(req, timeout=15).read()
+              except Exception as e:
+                  print("Discord post failed:", e)
+
+          def wait_for_healthy(seconds):
+              end = time.time() + seconds
+              while time.time() < end:
+                  run = healthy_successor()
+                  if run:
+                      return run
+                  time.sleep(POLL_SEC)
+              return None
+
+          print(f"track job result: {RESULT}. Waiting up to {TIMEOUT // 60} min for a healthy restart...")
+          run = wait_for_healthy(TIMEOUT)
+          if run:
+              print(f"Healthy restart detected (run {run['id']}). No alert needed.")
+              sys.exit(0)
+
+          discord({
+              "title": "[ALERT] Tracker did not restart",
+              "description": (f"The previous run ended (`{RESULT}`) and no new tracker run has been "
+                              f"running stably within {TIMEOUT // 60} minutes. Data collection is "
+                              "likely stopped — check the runner and the Actions page."),
+              "color": 15548997,
+              "fields": [
+                  {"name": "Ended run", "value": f"[{CURRENT}]({RUN_URL})", "inline": True},
+                  {"name": "Track result", "value": RESULT, "inline": True},
+              ],
+              "footer": {"text": "IDVTuber Tracker watchdog"},
+          }, mention=True)
+          print("Alert sent.")
+
+          if RECOVER > 0:
+              run = wait_for_healthy(RECOVER)
+              if run:
+                  discord({
+                      "title": "[OK] Tracker recovered",
+                      "description": f"Run {run['id']} is now running stably.",
+                      "color": 5763719,
+                      "footer": {"text": "IDVTuber Tracker watchdog"},
+                  })
+                  print("Recovery notice sent.")
+              else:
+                  print("Still no healthy run after the recovery window.")
+          PY
